@@ -1,0 +1,170 @@
+name: Render NVIDIA Comeback Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      chapter:
+        description: 'Chapter to render (1-8, or "all")'
+        required: true
+        default: '1'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+          - '5'
+          - '6'
+          - '7'
+          - '8'
+          - 'all'
+      render_mode:
+        description: 'Render mode'
+        required: true
+        default: 'frames'
+        type: choice
+        options:
+          - 'frames'
+          - 'render'
+          - 'full'
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ffmpeg libfreetype6-dev libpng-dev pkg-config
+
+    - name: Install Python dependencies
+      run: |
+        pip install --break-system-packages skia-python sherpa-onnx soundfile scipy numpy
+
+    - name: Download ASR model
+      run: |
+        mkdir -p ~/models
+        cd ~/models
+        curl -sSL -O https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2
+        tar xjf sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2
+
+    - name: Download fonts
+      run: |
+        mkdir -p ~/vid/fonts
+        cd ~/vid/fonts
+        G=https://raw.githubusercontent.com/google/fonts/main
+        for f in ofl/caveatbrush/CaveatBrush-Regular.ttf ofl/kalam/Kalam-Bold.ttf apache/permanentmarker/PermanentMarker-Regular.ttf ofl/patrickhand/PatrickHand-Regular.ttf ofl/bangers/Bangers-Regular.ttf; do
+          curl -sSL -O $G/$f
+        done
+
+    - name: Create project symlinks
+      run: |
+        mkdir -p ~/vid/project
+        ln -sf $GITHUB_WORKSPACE/ch1 ~/vid/project/ch1
+        ln -sf $GITHUB_WORKSPACE/ch2 ~/vid/project/ch2
+        ln -sf $GITHUB_WORKSPACE/ch3 ~/vid/project/ch3
+        ln -sf $GITHUB_WORKSPACE/ch4 ~/vid/project/ch4
+        ln -sf $GITHUB_WORKSPACE/ch5 ~/vid/project/ch5
+        ln -sf $GITHUB_WORKSPACE/ch6 ~/vid/project/ch6
+        ln -sf $GITHUB_WORKSPACE/ch7 ~/vid/project/ch7
+        ln -sf $GITHUB_WORKSPACE/ch8 ~/vid/project/ch8
+        ln -sf $GITHUB_WORKSPACE/code ~/vid/project/code
+
+    - name: Generate contact sheet (frames)
+      if: inputs.render_mode == 'frames' || inputs.render_mode == 'full'
+      run: |
+        CHAPTERS="${{ github.event.inputs.chapter }}"
+        if [ "$CHAPTERS" = "all" ]; then
+          CHAPTERS="1 2 3 4 5 6 7 8"
+        fi
+        for ch in $CHAPTERS; do
+          echo "Generating frames for Chapter $ch..."
+          cd ~/vid/project/ch$ch
+          python demo.py frames $(seq -f "%g:0.1" 0 27)
+        done
+
+    - name: Render video shots
+      if: inputs.render_mode == 'render' || inputs.render_mode == 'full'
+      run: |
+        CHAPTERS="${{ github.event.inputs.chapter }}"
+        if [ "$CHAPTERS" = "all" ]; then
+          CHAPTERS="1 2 3 4 5 6 7 8"
+        fi
+        for ch in $CHAPTERS; do
+          echo "Rendering Chapter $ch..."
+          cd ~/vid/project/ch$ch
+          # Render in parallel batches of 4
+          for batch in $(seq 0 4 27); do
+            pids=()
+            for i in $(seq $batch $((batch + 3))); do
+              if [ $i -le 27 ]; then
+                python demo.py render $i 1 &
+                pids+=($!)
+              fi
+            done
+            wait "${pids[@]}"
+          done
+        done
+
+    - name: Mix audio and create final video
+      if: inputs.render_mode == 'full'
+      run: |
+        CHAPTERS="${{ github.event.inputs.chapter }}"
+        if [ "$CHAPTERS" = "all" ]; then
+          CHAPTERS="1 2 3 4 5 6 7 8"
+        fi
+        for ch in $CHAPTERS; do
+          echo "Mixing and creating final video for Chapter $ch..."
+          cd ~/vid/project/ch$ch
+          python mix.py
+          cd ~/vid/project/ch$ch
+          for i in $(seq 0 27); do printf "file '$PWD/shots/%02d.mp4'\n" $i; done > list.txt
+          ffmpeg -y -f concat -safe 0 -i list.txt -c copy video.mp4
+          ffmpeg -y -i mix_raw.wav -af loudnorm=I=-14:TP=-1.5:LRA=7 -ar 48000 mix.wav
+          ffmpeg -y -i video.mp4 -i mix.wav -map 0:v -map 1:a -c:v copy -c:a aac -b:a 256k -shortest final.mp4
+        done
+
+    - name: Join all chapters (if all)
+      if: inputs.render_mode == 'full' && github.event.inputs.chapter == 'all'
+      run: |
+        cd ~/vid/project
+        for d in ch*/; do echo "file '$PWD/${d}final.mp4'"; done > chapters.txt
+        ffmpeg -y -f concat -safe 0 -i chapters.txt -c:v copy -af loudnorm=I=-14:TP=-1.5:LRA=7 -c:a aac -b:a 256k full_video.mp4
+
+    - name: Upload frames artifact
+      if: inputs.render_mode == 'frames' || inputs.render_mode == 'full'
+      uses: actions/upload-artifact@v4
+      with:
+        name: frames-ch${{ github.event.inputs.chapter }}
+        path: |
+          ~/vid/project/ch*/frames/
+        retention-days: 7
+
+    - name: Upload rendered shots artifact
+      if: inputs.render_mode == 'render' || inputs.render_mode == 'full'
+      uses: actions/upload-artifact@v4
+      with:
+        name: shots-ch${{ github.event.inputs.chapter }}
+        path: |
+          ~/vid/project/ch*/shots/
+        retention-days: 7
+
+    - name: Upload final videos artifact
+      if: inputs.render_mode == 'full'
+      uses: actions/upload-artifact@v4
+      with:
+        name: final-video-ch${{ github.event.inputs.chapter }}
+        path: |
+          ~/vid/project/ch*/final.mp4
+          ~/vid/project/full_video.mp4
+        retention-days: 7
